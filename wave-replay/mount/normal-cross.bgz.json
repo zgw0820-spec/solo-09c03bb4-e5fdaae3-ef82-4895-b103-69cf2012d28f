@@ -1,0 +1,36 @@
+{
+  "archive": "normal-cross.bgz",
+  "index": "normal-cross.bgz.gzi",
+  "format": "BGZF + GZI",
+  "content_rule": "byte(offset) = fmix32(offset) & 0xff",
+  "block_uncompressed": 32768,
+  "block_count": 1024,
+  "registered_size": 33554432,
+  "uncompressed_sha256": "132ebb132ae58f7d7fe09846b733d81b1e30c7e5842ae62ace7768e532d2d750",
+  "compressed_size": 33591324,
+  "note": "全部块边界/解压长度/CRC 正常；用于正常跨块与 32MiB 取段",
+  "cases": [
+    {
+      "id": "cross-small",
+      "label": "跨块小段 [100000, 200000]",
+      "start": 100000,
+      "end": 200000,
+      "expect": "206"
+    },
+    {
+      "id": "cross-mid",
+      "label": "跨 8 块中段 [1_000_000, 1_300_000]",
+      "start": 1000000,
+      "end": 1300000,
+      "expect": "206"
+    },
+    {
+      "id": "full-32m",
+      "label": "完整 32MiB 跨 1024 块 [0, 33554431]",
+      "start": 0,
+      "end": 33554431,
+      "expect": "206",
+      "memory_check": true
+    }
+  ]
+}

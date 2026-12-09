@@ -1,0 +1,36 @@
+{
+  "archive": "canonical-bgzip-style.bgz",
+  "index": "canonical-bgzip-style.bgz.gzi",
+  "format": "BGZF + GZI (htslib/bgzip 边界式索引：无显式 (0,0) 首条)",
+  "content_rule": "byte(offset) = fmix32(offset) & 0xff",
+  "block_uncompressed": 32768,
+  "block_count": 32,
+  "index_convention": "boundary",
+  "registered_size": 1048576,
+  "uncompressed_sha256": "59b0e977b332d2f48ddc2f2fe67f264b6b54d4d83ce73d3617fd66c859d1a00b",
+  "compressed_size": 1049756,
+  "note": "索引写法与 bgzip -i 产物一致（首条为第 1 块起点）；服务端会自动补出隐式 (0,0) 边界",
+  "cases": [
+    {
+      "id": "first-block",
+      "label": "仅首块 [0, 4095]（依赖隐式 (0,0)）-> 206",
+      "start": 0,
+      "end": 4095,
+      "expect": "206"
+    },
+    {
+      "id": "cross-blocks",
+      "label": "跨块 [40000, 100000] -> 206",
+      "start": 40000,
+      "end": 100000,
+      "expect": "206"
+    },
+    {
+      "id": "last-block",
+      "label": "末块尾部 [1048560, 1048575]（含 EOF 标记对齐）-> 206",
+      "start": 1048560,
+      "end": 1048575,
+      "expect": "206"
+    }
+  ]
+}

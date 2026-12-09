@@ -1,0 +1,49 @@
+{
+  "archive": "middle-bad.bgz",
+  "index": "middle-bad.bgz.gzi",
+  "format": "BGZF + GZI",
+  "content_rule": "byte(offset) = fmix32(offset) & 0xff",
+  "block_uncompressed": 32768,
+  "block_count": 64,
+  "registered_size": 2097152,
+  "uncompressed_sha256": "8d3aa1fda468d7dcf3bd21afbd51ea988745c5a6557cf4bebe198eb4772c1f59",
+  "compressed_size": 2099484,
+  "bad_block": {
+    "index": 32,
+    "block_offset_uncompressed": 1048576,
+    "corruption": "CRC32 trailer overwritten with 0xdeadbeef"
+  },
+  "note": "第 32 块为中间坏块；覆盖它的区间整体拒绝且不返回字节，避开该块的前后区间照常 206",
+  "cases": [
+    {
+      "id": "bad-exact",
+      "label": "恰好取坏块 [1048576, 1081343] -> 422 报块起点 1048576",
+      "start": 1048576,
+      "end": 1081343,
+      "expect": "BLOCK_INVALID",
+      "expect_block_offset": 1048576
+    },
+    {
+      "id": "bad-cross",
+      "label": "跨坏块区间 [1040000, 1060000] -> 422",
+      "start": 1040000,
+      "end": 1060000,
+      "expect": "BLOCK_INVALID",
+      "expect_block_offset": 1048576
+    },
+    {
+      "id": "safe-before",
+      "label": "坏块之前 [0, 1048575]（前 32 块）-> 206",
+      "start": 0,
+      "end": 1048575,
+      "expect": "206"
+    },
+    {
+      "id": "safe-after",
+      "label": "坏块之后 [1081344, 2097151]（后 32 块）-> 206",
+      "start": 1081344,
+      "end": 2097151,
+      "expect": "206"
+    }
+  ]
+}

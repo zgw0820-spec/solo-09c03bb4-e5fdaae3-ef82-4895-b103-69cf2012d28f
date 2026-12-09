@@ -1,11 +1,11 @@
+# 构建上下文排除项（注意：不要排除 mount/，样例归档需要进镜像）
 .venv/
-__pycache__/
+**/__pycache__/
 *.pyc
-traces/*.log
-traces/*.out
-traces/*.out.*
-traces/*.json
-traces/*.pid
-data/*.bin
-data/*.json
+*.pyo
+.pytest_cache/
 .git/
+traces/
+data/
+tests/
+*.pid

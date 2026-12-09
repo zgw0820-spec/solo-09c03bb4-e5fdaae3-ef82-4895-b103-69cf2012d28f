@@ -1,16 +1,20 @@
 services:
   wave:
     build: .
-    image: wave-replay:latest
-    container_name: wave-replay
+    image: wave-replay-bgzf:latest
+    container_name: wave-replay-bgzf
     ports:
       - "8000:8000"
     environment:
-      WAVE_CHUNK_SIZE: "65536"
-      WAVE_INTERLEAVE_DELAY: "0.05"
+      # 挂载目录：宿主机 ./mount 只读挂载进容器；值班员把 BGZF 归档与 .gzi 放这里
+      WAVE_MOUNT_DIR: /data/archives
+      WAVE_SEGMENT_HISTORY: "100"
+    volumes:
+      - ./mount:/data/archives:ro
     restart: unless-stopped
     healthcheck:
-      test: ["CMD", "python", "-c", "import urllib.request,sys; sys.exit(0 if urllib.request.urlopen('http://127.0.0.1:8000/healthz').status==200 else 1)"]
+      test: ["CMD", "python", "-c", "import urllib.request,sys; sys.exit(0 if urllib.request.urlopen('http://127.0.0.1:8000/healthz', timeout=3).status==200 else 1)"]
       interval: 5s
-      timeout: 3s
-      retries: 10
+      timeout: 4s
+      retries: 12
+      start_period: 10s

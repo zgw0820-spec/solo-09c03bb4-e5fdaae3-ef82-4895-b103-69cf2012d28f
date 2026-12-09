@@ -1,44 +1,103 @@
-"""FastAPI 本地录波供数服务。
+"""BGZF 录波归档按未压缩字节单段取数服务（FastAPI）。
 
-只支持「指定起止字节的单段 HTTP Range」，提供：
-  GET  /wave?start=&end=&lane=   或   Range: bytes=start-end
-  POST /mode                     启用修复 / 回退原读法
-  POST /requests/{id}/pause|resume
-  GET  /state                    PID、句柄数、取段校验结果
-全程只有一个服务进程，模式切换不重启进程。
+值班员在回放页选择挂载目录里的 BGZF 归档（``*.bgz`` / ``*.bgzf``），
+填写登记的原档长度（未压缩总字节），按故障记录上的起止字节取段。
+
+坐标约定
+--------
+``GET /bgzf/wave?archive=NAME&orig_size=N`` 配合
+``Range: bytes=start-end``（或 ``start/end`` 查询参数，闭区间）中的偏移
+一律按**解压后原档字节**计。服务端：
+
+1. 解析并严格校验同名 ``.gzi``（截断/错序即 422）；
+2. 把未压缩区间映射到涉及的连续 BGZF 块；
+3. 只读取这些块，逐块核验块边界、解压长度/ISIZE、CRC32，并与索引链、
+   登记原档长度对齐——**全部通过后才构造 206 响应**；
+4. 任一坏块/截断返回 422 JSON，其中 ``block_offset`` 是该块在原档中的
+   起点，且响应中不含任何录波字节；同档避开坏块的区间不受影响；
+5. 206 流式发送时第二遍只读这些块、逐块解压切片，内存按块有界。
+
+响应头 ``X-Compressed-Bytes`` 给出本次取段涉及块的压缩字节总数。
 """
 
 from __future__ import annotations
 
-import json
-import os
-import time
 import asyncio
 import logging
+import os
+import time
+import uuid
+from collections import deque
 from contextlib import asynccontextmanager
+from dataclasses import asdict, dataclass, field
 from pathlib import Path
+from typing import Optional
 
 from fastapi import FastAPI, Request
 from fastapi.responses import JSONResponse, StreamingResponse
 from fastapi.staticfiles import StaticFiles
 
-from .control import BUGGY, FIXED, Registry
-from .sample import expected_bytes
-from .store import WaveStore
+from .bgzf import (
+    BgzfError,
+    BlockIntegrityError,
+    IndexInvalid,
+    IndexMissing,
+    RangeRequestError,
+    compressed_bytes_of,
+    load_gzi,
+    plan_range,
+    read_block_slice,
+    verify_plan,
+)
+from .catalog import ArchiveCatalog, CatalogError
 
-log = logging.getLogger("wave")
+log = logging.getLogger("wave.bgzf")
 
-CHUNK_SIZE = int(os.environ.get("WAVE_CHUNK_SIZE", "65536"))
-DATA_PATH = os.environ.get("WAVE_DATA", "/data/sample.bin")
-INTERLEAVE_DELAY = float(os.environ.get("WAVE_INTERLEAVE_DELAY", "0.05"))
-INTENT_LOG = os.environ.get("WAVE_INTENT_LOG", "")
+ROOT_DIR = Path(__file__).resolve().parent.parent
+DEFAULT_MOUNT = ROOT_DIR / "mount"
+MOUNT_DIR = os.environ.get("WAVE_MOUNT_DIR", str(DEFAULT_MOUNT))
+SEGMENT_HISTORY = int(os.environ.get("WAVE_SEGMENT_HISTORY", "100"))
 
 
-def _open_intent_log():
-    if not INTENT_LOG:
-        return None
-    f = open(INTENT_LOG, "a", buffering=1, encoding="utf-8")
-    return f
+# ---------------------------------------------------------------- 取段登记
+
+
+@dataclass
+class SegmentRecord:
+    request_id: str
+    ts: float
+    archive: str
+    orig_size: int
+    start: int            # 左闭（未压缩）
+    end_inclusive: int    # 右闭（未压缩）
+    status: str           # "206" | "error"
+    blocks: int = 0
+    compressed_bytes: int = 0
+    bytes_sent: int = 0
+    error_code: Optional[str] = None
+    block_index: Optional[int] = None
+    block_offset: Optional[int] = None          # 坏块在原档（未压缩）中的起点
+    block_compressed_offset: Optional[int] = None
+    stage: Optional[str] = None
+    reason: Optional[str] = None
+    finished_at: Optional[float] = None
+
+    def to_dict(self) -> dict:
+        return asdict(self)
+
+
+class SegmentLog:
+    def __init__(self, maxlen: int = SEGMENT_HISTORY):
+        self._items: deque[SegmentRecord] = deque(maxlen=maxlen)
+
+    def add(self, rec: SegmentRecord) -> None:
+        self._items.append(rec)
+
+    def snapshot(self) -> list[dict]:
+        return [r.to_dict() for r in reversed(self._items)]
+
+
+# ---------------------------------------------------------------- 生命周期
 
 
 @asynccontextmanager
@@ -47,43 +106,63 @@ async def lifespan(app: FastAPI):
         level=logging.INFO,
         format="%(asctime)s %(levelname)s %(name)s %(message)s",
     )
-    store = WaveStore(DATA_PATH, interleave_delay=INTERLEAVE_DELAY)
-    registry = Registry()
-    intent_f = _open_intent_log()
-    app.state.store = store
-    app.state.registry = registry
-    app.state.intent_f = intent_f
-    app.state.chunk_size = CHUNK_SIZE
+    catalog = ArchiveCatalog(MOUNT_DIR)
+    app.state.catalog = catalog
+    app.state.segments = SegmentLog()
+    archives = catalog.list_archives()
     log.info(
-        "service ready pid=%d chunk_size=%d interleave_delay=%.3f mode=%s",
-        os.getpid(), CHUNK_SIZE, INTERLEAVE_DELAY, registry.mode,
+        "BGZF 回放服务就绪 pid=%d mount=%s archives=%d",
+        os.getpid(), catalog.root, len(archives),
     )
-    try:
-        yield
-    finally:
-        store.close()
-        if intent_f:
-            intent_f.close()
+    for info in archives:
+        log.info(
+            "  archive=%s size=%d index=%s entries=%s convention=%s%s",
+            info.name, info.size_bytes, info.index_name,
+            info.index_entries, info.index_convention,
+            f" index_error={info.index_error}" if info.index_error else "",
+        )
+    yield
 
 
-app = FastAPI(title="wave-replay", lifespan=lifespan)
-
-
-def log_intent(app: FastAPI, rid: str, lane: str, kind: str, op: str,
-               offset: int, n: int, idx: int) -> None:
-    """记录每次读系统调用的「意图」，供与 strace 日志按时间对齐分析。"""
-    f = getattr(app.state, "intent_f", None)
-    if f is None:
-        return
-    f.write(json.dumps({
-        "ts": time.time(), "rid": rid, "lane": lane,
-        "kind": kind, "op": op, "offset": offset, "n": n, "chunk": idx,
-    }, ensure_ascii=False) + "\n")
+app = FastAPI(title="wave-replay-bgzf", lifespan=lifespan)
 
 
 # ---------------------------------------------------------------- Range 解析
 
+
+def parse_single_range_header(raw: str, size: int) -> tuple[int, int]:
+    """只接受 ``bytes=start-end`` 单段；偏移按未压缩字节计，size=登记原档长度。
+
+    返回左闭右开 ``(start, end_exclusive)``。
+    """
+    if not raw.startswith("bytes="):
+        raise RangeRequestError("仅支持 bytes= 单位的 Range")
+    spec = raw[len("bytes="):].strip()
+    if "," in spec:
+        raise RangeRequestError("仅支持单段 Range，不支持多段")
+    if spec.startswith("-") or spec.endswith("-"):
+        raise RangeRequestError("仅支持显式起止字节 bytes=start-end（不支持后缀/开放范围）")
+    parts = [p.strip() for p in spec.split("-")]
+    if len(parts) != 2 or not parts[0].isdigit() or not parts[1].isdigit():
+        raise RangeRequestError(f"无法解析 Range: {raw!r}")
+    start, end_inclusive = int(parts[0]), int(parts[1])
+    if start > end_inclusive:
+        raise RangeRequestError("Range 起始字节大于结束字节")
+    if start >= size:
+        raise RangeRequestError(
+            f"起始字节 {start} 超出登记原档长度 {size}（未压缩坐标）", status=416
+        )
+    if end_inclusive >= size:
+        raise RangeRequestError(
+            f"结束字节 {end_inclusive} 超出登记原档长度 {size - 1}（未压缩坐标）",
+            status=416,
+        )
+    return start, end_inclusive + 1
+
+
 class RangeError(Exception):
+    """旧版（平台基线）Range 解析异常的兼容类型，带 HTTP 状态与中文 detail。"""
+
     def __init__(self, status: int, detail: str):
         super().__init__(detail)
         self.status = status
@@ -91,204 +170,296 @@ class RangeError(Exception):
 
 
 def parse_single_range(raw: str, size: int) -> tuple[int, int]:
-    """只接受 bytes=start-end 形式的单段，多段/后缀范围一律拒绝。"""
-    if not raw.startswith("bytes="):
-        raise RangeError(400, "仅支持 bytes= 单位的 Range")
-    spec = raw[len("bytes="):].strip()
-    if "," in spec:
-        raise RangeError(400, "仅支持单段 Range，不支持多段")
-    if spec.startswith("-") or spec.endswith("-"):
-        raise RangeError(400, "仅支持显式起止字节 bytes=start-end")
-    parts = [p.strip() for p in spec.split("-")]
-    if len(parts) != 2 or not parts[0].isdigit() or not parts[1].isdigit():
-        raise RangeError(400, f"无法解析 Range: {raw!r}")
-    start, end = int(parts[0]), int(parts[1])
-    if start > end:
-        raise RangeError(400, "Range 起始字节大于结束字节")
-    if start >= size:
-        raise RangeError(416, f"起始字节 {start} 超出文件大小 {size}")
-    if end >= size:
-        raise RangeError(416, f"结束字节 {end} 超出文件大小 {size - 1}")
-    return start, end + 1  # 转为左闭右开
+    """兼容旧测试/旧调用的 Range 解析：语义同 :func:`parse_single_range_header`。"""
+    try:
+        return parse_single_range_header(raw, size)
+    except RangeRequestError as exc:
+        raise RangeError(exc.status, exc.detail) from exc
 
 
-def resolve_range(request: Request, store: WaveStore) -> tuple[int, int]:
-    q_start = request.query_params.get("start")
-    q_end = request.query_params.get("end")
-    if q_start is not None or q_end is not None:
-        if q_start is None or q_end is None or not q_start.isdigit() or not q_end.isdigit():
-            raise RangeError(400, "查询参数需要同时提供整数 start 与 end（闭区间）")
-        start, end_inclusive = int(q_start), int(q_end)
-        if start > end_inclusive or end_inclusive >= store.size or start < 0:
-            raise RangeError(416, f"区间 [{start},{end_inclusive}] 超出文件 [0,{store.size - 1}]")
-        return start, end_inclusive + 1
+def resolve_uncompressed_range(request: Request, orig_size: int) -> tuple[int, int, str]:
+    """返回 (start, end_exclusive, 坐标来源)。
+
+    查询参数 start/end 为闭区间（与故障记录写法一致）；否则解析 Range 头。
+    """
+    q = request.query_params
+    if "start" in q or "end" in q:
+        s, e = q.get("start"), q.get("end")
+        if s is None or e is None or not s.isdigit() or not e.isdigit():
+            raise RangeRequestError("查询参数需要同时提供非负整数 start 与 end（闭区间）")
+        start, end_inclusive = int(s), int(e)
+        if start > end_inclusive:
+            raise RangeRequestError("start 大于 end")
+        if end_inclusive >= orig_size:
+            raise RangeRequestError(
+                f"区间 [{start},{end_inclusive}] 超出登记原档 [0,{orig_size - 1}]",
+                status=416,
+            )
+        return start, end_inclusive + 1, "query"
     raw = request.headers.get("range")
     if raw is None:
-        raise RangeError(400, "缺少 Range: bytes=start-end 请求头或 start/end 查询参数")
-    return parse_single_range(raw, store.size)
+        raise RangeRequestError("缺少 Range: bytes=start-end 请求头，或 start/end 查询参数")
+    start, end_excl = parse_single_range_header(raw, orig_size)
+    return start, end_excl, "header"
 
 
-# ------------------------------------------------------------------ 流式取段
-
-async def segment_stream(request: Request, rec, start: int, end: int):
-    store: WaveStore = request.app.state.store
-    registry: Registry = request.app.state.registry
-    chunk_size = request.app.state.chunk_size
-    rid, lane = rec.request_id, rec.lane
-    pos, idx = start, 0
-    try:
-        while pos < end:
-            # 暂停闸门：暂停的一路保持在途连接，不继续取数
-            while registry.is_paused(rid):
-                rec.state = "paused"
-                if not rec.pause_hit:
-                    rec.pause_hit = True
-                await asyncio.sleep(0.1)
-            if rec.state == "paused":
-                rec.state = "running"
-
-            n = min(chunk_size, end - pos)
-
-            # 选择本块读法：
-            # 1) 已固定的请求粘性使用 fixed（回退也不改在途请求）
-            # 2) 原读法请求，仅当已发前缀全部正确且全局已切 fixed 时，
-            #    从当前进度升级为 fixed 接着发完
-            if rec.reader_kind == FIXED:
-                kind = FIXED
-            elif registry.current_mode() == FIXED and rec.bad_chunks == 0:
-                rec.reader_kind = FIXED
-                rec.upgraded = True
-                kind = FIXED
-            else:
-                kind = BUGGY
-
-            if kind == FIXED:
-                log_intent(request.app, rid, lane, kind, "pread", pos, n, idx)
-                buf = await store.read_fixed(pos, n)
-            else:
-                log_intent(request.app, rid, lane, kind, "lseek", pos, n, idx)
-                log_intent(request.app, rid, lane, kind, "read", pos, n, idx)
-                buf = await store.read_buggy(pos, n)
-
-            ok = buf == expected_bytes(pos, len(buf))
-            rec.chunks_sent += 1
-            rec.bytes_sent += len(buf)
-            if not ok:
-                rec.bad_chunks += 1
-                if rec.first_bad_at is None:
-                    rec.first_bad_at = pos
-            pos += len(buf)
-            idx += 1
-            yield buf
-            if len(buf) < n:  # 读到短块，收尾
-                break
-        rec.state = "done" if rec.bad_chunks == 0 else "error"
-    except asyncio.CancelledError:
-        rec.state = "disconnected"
-        raise
-    except Exception:  # noqa: BLE001 - 任何异常都登记后交回 ASGI
-        logging.getLogger("wave").exception("stream failed rid=%s", rid)
-        rec.state = "error"
-        raise
-    finally:
-        rec.finished_at = time.time()
-        registry.paused.discard(rid)
+def parse_orig_size(request: Request) -> int:
+    raw = request.query_params.get("orig_size") or request.query_params.get("registered_size")
+    if raw is None or not raw.strip().isdigit() or int(raw) <= 0:
+        raise RangeRequestError(
+            "必须填写登记的原档长度 orig_size（解压后未压缩总字节，正整数）",
+            status=400,
+        )
+    return int(raw)
 
 
-# ---------------------------------------------------------------------- 路由
+def error_json(exc: BgzfError) -> JSONResponse:
+    return JSONResponse(status_code=exc.status, content=exc.to_dict())
+
+
+# ---------------------------------------------------------------- 路由
+
 
 @app.get("/healthz")
 async def healthz():
-    return {"ok": True}
-
-
-@app.get("/meta")
-async def meta(request: Request):
-    store: WaveStore = request.app.state.store
-    sidecar = Path(store.path + ".json")
-    info = {}
-    if sidecar.exists():
-        info = json.loads(sidecar.read_text(encoding="utf-8"))
-    return {
-        "path": store.path,
-        "size": store.size,
-        "fd": store.fd,
-        "chunk_size": request.app.state.chunk_size,
-        "interleave_delay": store.interleave_delay,
-        "sidecar": info,
-    }
+    return {"ok": True, "service": "wave-replay-bgzf", "pid": os.getpid()}
 
 
 @app.get("/state")
 async def state(request: Request):
-    store: WaveStore = request.app.state.store
-    registry: Registry = request.app.state.registry
-    snap = registry.snapshot()
-    snap["pid"] = os.getpid()
-    snap["recording_handle_count"] = store.recording_handle_count()
-    snap["total_fd_count"] = store.total_fd_count()
-    snap["recording_path"] = store.path
-    return snap
+    catalog: ArchiveCatalog = request.app.state.catalog
+    seg_log: SegmentLog = request.app.state.segments
+    infos = catalog.list_archives()
+    snap = seg_log.snapshot()
+    return {
+        "pid": os.getpid(),
+        "mount_dir": str(catalog.root),
+        "archive_count": len(infos),
+        "archives": [i.to_dict() for i in infos],
+        "segment_count": len(snap),
+        "recent": snap[:20],
+    }
 
 
-@app.post("/mode")
-async def set_mode(request: Request):
-    registry: Registry = request.app.state.registry
-    body = await request.body()
+@app.get("/archives")
+async def list_archives(request: Request):
+    catalog: ArchiveCatalog = request.app.state.catalog
+    infos = catalog.list_archives()
+    return {"mount_dir": str(catalog.root), "archives": [i.to_dict() for i in infos]}
+
+
+@app.get("/archives/{name}")
+async def get_archive(name: str, request: Request):
+    catalog: ArchiveCatalog = request.app.state.catalog
     try:
-        payload = json.loads(body or b"{}")
-        mode = payload["mode"]
-    except (json.JSONDecodeError, KeyError):
-        return JSONResponse(status_code=400, content={"detail": "需要 JSON body: {\"mode\": \"buggy|fixed\"}"})
+        info = catalog.get_info(name)
+    except CatalogError as exc:
+        return JSONResponse(status_code=exc.status,
+                            content={"ok": False, "error": exc.code, "detail": exc.detail})
+    data = info.to_dict()
+    idx_path = catalog.index_path_for(catalog.resolve(name))
+    if idx_path is not None and info.index_error is None:
+        try:
+            idx = load_gzi(idx_path, archive_size=info.size_bytes)
+            data["index_entries_detail"] = [
+                {"block_index": i, "compressed_offset": c, "uncompressed_offset": u}
+                for i, (c, u) in enumerate(idx.entries)
+            ]
+        except BgzfError as exc:
+            data["index_error"] = exc.detail
+    return data
+
+
+@app.get("/segments")
+async def list_segments(request: Request):
+    return {"segments": request.app.state.segments.snapshot()}
+
+
+async def _prepare(request: Request):
+    """公共准备：解析归档/登记长度/区间，完成索引与全块核验。
+
+    成功返回 (catalog, seg_log, archive_path, idx, plan, verified, fsize,
+    orig_size, start, end_excl, rid)；失败返回 JSONResponse。
+    """
+    catalog: ArchiveCatalog = request.app.state.catalog
+    seg_log: SegmentLog = request.app.state.segments
+    rid = uuid.uuid4().hex[:12]
+    name = request.query_params.get("archive", "")
     try:
-        old = registry.set_mode(mode)
-    except ValueError as exc:
-        return JSONResponse(status_code=400, content={"detail": str(exc)})
-    return {"old_mode": old, "mode": registry.current_mode(), "pid": os.getpid()}
+        archive_path = catalog.resolve(name)
+    except CatalogError as exc:
+        return JSONResponse(status_code=exc.status,
+                            content={"ok": False, "error": exc.code, "detail": exc.detail}), None
+
+    try:
+        orig_size = parse_orig_size(request)
+        start, end_excl, _source = resolve_uncompressed_range(request, orig_size)
+    except RangeRequestError as exc:
+        return error_json(exc), None
+
+    try:
+        idx = catalog.load_index(archive_path)
+    except (IndexMissing, IndexInvalid) as exc:
+        rec = SegmentRecord(
+            request_id=rid, ts=time.time(), archive=name, orig_size=orig_size,
+            start=0, end_inclusive=0, status="error",
+            error_code=exc.code, reason=exc.detail, finished_at=time.time(),
+        )
+        seg_log.add(rec)
+        return error_json(exc), None
+
+    fd = os.open(archive_path, os.O_RDONLY)
+    try:
+        fsize = os.fstat(fd).st_size
+        try:
+            plan = plan_range(idx, orig_size, start, end_excl, archive=name)
+            loop = asyncio.get_running_loop()
+            verified = await loop.run_in_executor(
+                None, verify_plan, fd, idx, plan, fsize
+            )
+        except BgzfError as exc:
+            os.close(fd)
+            rec = SegmentRecord(
+                request_id=rid, ts=time.time(), archive=name, orig_size=orig_size,
+                start=start, end_inclusive=end_excl - 1, status="error",
+                error_code=exc.code,
+                block_index=exc.extra.get("block_index"),
+                block_offset=exc.extra.get("block_offset"),
+                block_compressed_offset=exc.extra.get("block_compressed_offset"),
+                stage=exc.extra.get("stage"),
+                reason=exc.detail,
+                finished_at=time.time(),
+            )
+            seg_log.add(rec)
+            return error_json(exc), None
+    except OSError as exc:  # pragma: no cover
+        os.close(fd)
+        return JSONResponse(status_code=500,
+                            content={"ok": False, "error": "IO_ERROR", "detail": str(exc)}), None
+
+    ctx = {
+        "catalog": catalog, "seg_log": seg_log, "rid": rid, "name": name,
+        "archive_path": archive_path, "fd": fd, "idx": idx, "plan": plan,
+        "verified": verified, "fsize": fsize, "orig_size": orig_size,
+        "start": start, "end_excl": end_excl,
+    }
+    return None, ctx
 
 
-@app.post("/requests/{request_id}/pause")
-async def pause_request(request_id: str, request: Request):
-    registry: Registry = request.app.state.registry
-    if not registry.pause(request_id):
-        return JSONResponse(status_code=404, content={"detail": f"未知请求 {request_id}"})
-    return {"request_id": request_id, "paused": True}
-
-
-@app.post("/requests/{request_id}/resume")
-async def resume_request(request_id: str, request: Request):
-    registry: Registry = request.app.state.registry
-    registry.resume(request_id)
-    return {"request_id": request_id, "paused": False}
+@app.get("/bgzf/check")
+async def bgzf_check(request: Request):
+    """只做索引映射与全块核验，不返回录波字节（网页“预检”按钮用）。"""
+    err, ctx = await _prepare(request)
+    if err is not None:
+        return err
+    fd = ctx["fd"]
+    try:
+        cb = compressed_bytes_of(ctx["verified"])
+        return {
+            "ok": True,
+            "request_id": ctx["rid"],
+            "archive": ctx["name"],
+            "orig_size": ctx["orig_size"],
+            "start": ctx["start"],
+            "end": ctx["end_excl"] - 1,
+            "uncompressed_bytes": ctx["end_excl"] - ctx["start"],
+            "index_convention": ctx["idx"].convention,
+            "block_count": len(ctx["verified"]),
+            "compressed_bytes": cb,
+            "blocks": [
+                {
+                    "block_index": v.index,
+                    "block_offset": v.uoff,
+                    "block_compressed_offset": v.coff,
+                    "compressed_len": v.clen,
+                    "uncompressed_len": v.ulen,
+                }
+                for v in ctx["verified"]
+            ],
+        }
+    finally:
+        os.close(fd)
 
 
 @app.get("/wave")
-async def get_wave(request: Request):
-    store: WaveStore = request.app.state.store
-    registry: Registry = request.app.state.registry
-    try:
-        start, end = resolve_range(request, store)
-    except RangeError as exc:
-        return JSONResponse(status_code=exc.status, content={"detail": exc.detail})
+@app.get("/bgzf/wave")
+async def bgzf_wave(request: Request):
+    """单段 HTTP Range 取段（偏移按未压缩字节）；核验全过才返回 206。
 
-    lane = request.query_params.get("lane", "default")
-    rec = registry.create(lane=lane, start=start, end=end)
-    length = end - start
+    ``/wave`` 为沿用本项目旧路径的别名，与 ``/bgzf/wave`` 行为完全一致。
+    """
+    err, ctx = await _prepare(request)
+    if err is not None:
+        return err
+
+    seg_log: SegmentLog = ctx["seg_log"]
+    plan = ctx["plan"]
+    verified = ctx["verified"]
+    fd = ctx["fd"]
+    compressed_bytes = compressed_bytes_of(verified)
+    length = plan.length
+    end_inclusive = ctx["end_excl"] - 1
+
+    rec = SegmentRecord(
+        request_id=ctx["rid"], ts=time.time(), archive=ctx["name"],
+        orig_size=ctx["orig_size"], start=ctx["start"], end_inclusive=end_inclusive,
+        status="206", blocks=len(verified), compressed_bytes=compressed_bytes,
+    )
+    seg_log.add(rec)
+
     headers = {
         "Accept-Ranges": "bytes",
-        "Content-Range": f"bytes {start}-{end - 1}/{store.size}",
+        "Content-Range": f"bytes {ctx['start']}-{end_inclusive}/{ctx['orig_size']}",
         "Content-Length": str(length),
         "X-Request-Id": rec.request_id,
-        "X-Reader-Kind-At-Start": rec.reader_kind,
+        "X-Archive": ctx["name"],
+        "X-Orig-Size": str(ctx["orig_size"]),
+        "X-Block-Count": str(len(verified)),
+        "X-Compressed-Bytes": str(compressed_bytes),
+        "X-Index-Convention": ctx["idx"].convention,
+        "X-Verification": "blocks:boundary+length+crc:all-pass",
     }
+
+    loop = asyncio.get_running_loop()
+
+    async def stream():
+        sent = 0
+        try:
+            for ref in plan.blocks:
+                chunk = await loop.run_in_executor(
+                    None, read_block_slice, fd, ref,
+                    plan.start, plan.end, ctx["fsize"],
+                )
+                if chunk:
+                    sent += len(chunk)
+                    yield chunk
+            rec.bytes_sent = sent
+            rec.finished_at = time.time()
+            log.info(
+                "segment ok rid=%s archive=%s range=%d-%d blocks=%d "
+                "compressed=%d sent=%d",
+                rec.request_id, rec.archive, rec.start, rec.end_inclusive,
+                rec.blocks, rec.compressed_bytes, sent,
+            )
+        except Exception:
+            rec.status = "error"
+            rec.finished_at = time.time()
+            log.exception("segment stream failed rid=%s", rec.request_id)
+            raise
+        finally:
+            try:
+                os.close(fd)
+            except OSError:
+                pass
+
     return StreamingResponse(
-        segment_stream(request, rec, start, end),
+        stream(),
         status_code=206,
         media_type="application/octet-stream",
         headers=headers,
     )
 
 
-# 静态页面最后挂载，避免覆盖 API 路由
-_WEB_DIR = Path(__file__).resolve().parent.parent / "web"
+# 静态回放页最后挂载，避免覆盖 API 路由
+_WEB_DIR = ROOT_DIR / "web"
 app.mount("/", StaticFiles(directory=str(_WEB_DIR), html=True), name="web")
